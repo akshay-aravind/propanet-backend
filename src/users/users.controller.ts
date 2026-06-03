@@ -7,6 +7,7 @@ export class UsersController {
     constructor(private usersService: UsersService) {}
  @Post()
   createUser(@Body() body: CreateUserDto) {
+    console.log(body, 'createUser')
     return this.usersService.createUser(body);
   }
 
