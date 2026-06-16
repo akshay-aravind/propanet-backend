@@ -18,6 +18,10 @@ model User {
   password  String
   user_type String
   createdAt DateTime @default(now())
+  firstname String
+  lastname String
+  fullname String
+  address String
 }
 
 model Product {
