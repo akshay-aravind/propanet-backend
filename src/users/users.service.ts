@@ -29,7 +29,7 @@ async createUser(data: CreateUserDto) {
       select: {
         id: true,
         email: true,
-        name: true,
+        fullname: true,
         createdAt: true,
       },
     });
@@ -58,7 +58,7 @@ async getUsers(query: GetUsersQueryDto) {
       where: { id },
       select: {
         id: true,
-        name: true,
+        fullname: true,
         email: true,
         createdAt: true,
       },
@@ -92,7 +92,7 @@ async getUsers(query: GetUsersQueryDto) {
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
-        name: true,
+        fullname: true,
         email: true,
         createdAt: true,
       },
