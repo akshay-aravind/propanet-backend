@@ -9,6 +9,9 @@ export default defineConfig({
     path: "prisma/migrations",
   },
   datasource: {
-    url: process.env["DATABASE_URL"],
+    // Migrations run as the OWNER role. In production set MIGRATE_DATABASE_URL to the
+    // owner connection and point the app's DATABASE_URL at the restricted propanet_app
+    // role (see prisma/security/roles.sql). Locally they can be the same.
+    url: process.env["MIGRATE_DATABASE_URL"] ?? process.env["DATABASE_URL"],
   },
 });

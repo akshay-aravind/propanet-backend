@@ -1,10 +1,9 @@
 import { Module } from '@nestjs/common';
 import { ProductsController } from './products.controller';
 import { ProductsService } from './products.service';
-import { PrismaModule } from '../prisma/prisma.module';
 
+// PrismaModule, TenantModule, AuthzModule and AuditModule are all @Global.
 @Module({
-  imports: [PrismaModule],
   controllers: [ProductsController],
   providers: [ProductsService],
 })

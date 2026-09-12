@@ -1,34 +1,326 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Get a free hosted Postgres database in seconds: `npx create-db`
+// Propanet — identity, tenancy & authorization schema.
+//
+// Read docs/architecture/identity-and-tenancy.md before touching this file.
+//
+// Two invariants govern everything here:
+//   1. A `User` has NO businessId. Every role/scope attaches to a `Membership`.
+//   2. Every business-scoped table carries a non-null `business_id` and is protected
+//      by forced row-level security (see the RLS migration). check:rls enforces this.
+//
+// Table and business_id column names are mapped to snake_case so the hand-written
+// RLS policies and the check:rls script read against a stable physical schema.
 
 generator client {
-provider = "prisma-client-js"
+  provider = "prisma-client-js"
 }
 
 datasource db {
   provider = "postgresql"
+  // Connection URL lives in prisma.config.ts (Prisma 7 no longer accepts `url` here).
+  // The app connects via the driver adapter in PrismaService; migrations use the
+  // config URL. See docs/architecture/identity-and-tenancy.md for the owner/app role split.
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────────────────────
 
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum BusinessStatus {
+  ACTIVE
+  SUSPENDED
+  UNCLAIMED // invited counterparty with no users yet; claimed later via domain verification
+}
+
+enum MembershipStatus {
+  INVITED
+  ACTIVE
+  SUSPENDED
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+// Who performed an audited action. A staff member acting under a support grant is
+// recorded as actorType=employee with onBehalfOf=<businessId> — never as a user.
+enum ActorType {
+  user
+  employee
+  service_account
+  system
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tenant plane — identity
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A person. Identity only — proves "who", grants access to nothing on its own.
+// Deliberately has NO businessId: a user may belong to many businesses via Membership.
 model User {
-  id String @id @default(cuid())
-  email     String   @unique
-  password  String
-  user_type String
-  createdAt DateTime @default(now())
-  firstname String
-  lastname String
-  fullname String
-  address String
-  refreshToken String?
+  id        String     @id @default(cuid())
+  email     String     @unique
+  password  String // bcrypt hash
+  status    UserStatus @default(ACTIVE)
+  createdAt DateTime   @default(now())
+
+  memberships Membership[]
+  sessions    Session[]
+
+  @@map("users")
 }
 
-model Product {
-  id String @id @default(cuid())
+// A customer company — this is the tenant. The tenant *root*, not a tenant-scoped
+// row, so it keys isolation off its own `id` rather than a business_id column.
+model Business {
+  id        String         @id @default(cuid())
+  slug      String         @unique
   name      String
-  price     Float
-  stock     Int
-  createdAt DateTime @default(now())
+  parentId  String?        @map("parent_id") // subsidiary hierarchy — unused today, expensive to add later
+  canBuy    Boolean        @default(false) @map("can_buy")
+  canSell   Boolean        @default(false) @map("can_sell")
+  status    BusinessStatus @default(ACTIVE)
+  createdAt DateTime       @default(now())
+
+  parent   Business?  @relation("BusinessHierarchy", fields: [parentId], references: [id])
+  children Business[] @relation("BusinessHierarchy")
+
+  memberships   Membership[]
+  roles         Role[]
+  products      Product[]
+  supportGrants SupportAccessGrant[]
+
+  @@map("businesses")
+}
+
+// The link between a user and a business. All roles, permissions and scope attach
+// here — never to the User. `permsVersion` is bumped on any role/scope change and
+// carried in the tenant token so cached grants invalidate immediately.
+model Membership {
+  id           String           @id @default(cuid())
+  userId       String           @map("user_id")
+  businessId   String           @map("business_id")
+  status       MembershipStatus @default(INVITED)
+  permsVersion Int              @default(1) @map("perms_version")
+  createdAt    DateTime         @default(now())
+
+  user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  business Business         @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  roles    MembershipRole[]
+
+  @@unique([userId, businessId])
+  @@index([businessId])
+  @@map("memberships")
+}
+
+// Hashed refresh tokens for the identity plane. One row per active session; logout
+// and revocation clear/expire the row. Identity-plane (user-scoped), not business-scoped.
+model Session {
+  id        String    @id @default(cuid())
+  userId    String    @map("user_id")
+  tokenHash String    @map("token_hash") // bcrypt hash of the refresh token — never the raw token
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tenant plane — authorization (RBAC as data, never as code)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A capability, addressed by a stable code ("product.create"). Seeded rows — new
+// permissions are added to the seed file, never as string literals scattered in code.
+model Permission {
+  code        String @id // e.g. "product.create"
+  module      String // e.g. "product"
+  description String
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+// A named bundle of permissions. businessId null = system template (Owner, Admin,
+// Procurement Manager, Finance, Warehouse, Staff); a tenant may author its own.
+model Role {
+  id         String  @id @default(cuid())
+  businessId String? @map("business_id") // null = system template, readable by all tenants
+  name       String
+  isTemplate Boolean @default(false) @map("is_template")
+
+  business    Business?        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  permissions RolePermission[]
+  memberships MembershipRole[]
+
+  @@unique([businessId, name])
+  @@map("roles")
+}
+
+model RolePermission {
+  roleId         String  @map("role_id")
+  permissionCode String  @map("permission_code")
+  businessId     String? @map("business_id") // mirrors the owning role; null for template roles
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionCode], references: [code], onDelete: Cascade)
+
+  @@id([roleId, permissionCode])
+  @@index([permissionCode])
+  @@map("role_permissions")
+}
+
+// Assigns a role to a membership, with an optional attribute `scope`
+// ({ approvalLimit, warehouses, costCenters }) that layer-2 authorization reads.
+// business_id is denormalized from the membership so RLS filters without a join.
+model MembershipRole {
+  id           String @id @default(cuid())
+  membershipId String @map("membership_id")
+  roleId       String @map("role_id")
+  businessId   String @map("business_id")
+  scope        Json? // e.g. { "approvalLimit": 500000, "warehouses": ["kochi"] }
+
+  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([membershipId, roleId])
+  @@index([businessId])
+  @@map("membership_roles")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Platform plane — Propanet's own staff. Shares NO table/login/token with the
+// tenant plane. A staff member never receives a Membership. (Tables now; full
+// runtime — support grants, impersonation — lands in a later phase.)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Employee {
+  id        String         @id @default(cuid())
+  email     String         @unique
+  password  String
+  status    EmployeeStatus @default(ACTIVE)
+  createdAt DateTime       @default(now())
+
+  roles         EmployeeRole[]
+  supportGrants SupportAccessGrant[]
+
+  @@map("employees")
+}
+
+model PlatformPermission {
+  code        String @id // e.g. "platform.billing.read"
+  module      String
+  description String
+
+  roles PlatformRolePermission[]
+
+  @@map("platform_permissions")
+}
+
+model PlatformRole {
+  id   String @id @default(cuid())
+  name String @unique
+
+  permissions PlatformRolePermission[]
+  employees   EmployeeRole[]
+
+  @@map("platform_roles")
+}
+
+model PlatformRolePermission {
+  roleId         String @map("role_id")
+  permissionCode String @map("permission_code")
+
+  role       PlatformRole       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission PlatformPermission @relation(fields: [permissionCode], references: [code], onDelete: Cascade)
+
+  @@id([roleId, permissionCode])
+  @@map("platform_role_permissions")
+}
+
+model EmployeeRole {
+  employeeId String @map("employee_id")
+  roleId     String @map("role_id")
+
+  employee Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  role     PlatformRole @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([employeeId, roleId])
+  @@map("employee_roles")
+}
+
+// The ONLY way staff reach tenant data: time-boxed, ticket-coded, read-only by
+// default, surfaced in the tenant's own audit feed. (Schema now; enforced later.)
+model SupportAccessGrant {
+  id         String   @id @default(cuid())
+  employeeId String   @map("employee_id")
+  businessId String   @map("business_id")
+  reason     String
+  ticketRef  String   @map("ticket_ref")
+  readOnly   Boolean  @default(true) @map("read_only")
+  expiresAt  DateTime @map("expires_at")
+  createdAt  DateTime @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+  @@map("support_access_grants")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shared — audit. Append-only. Every mutation writes here via the single helper.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String    @id @default(cuid())
+  actorType  ActorType @map("actor_type")
+  actorId    String    @map("actor_id")
+  onBehalfOf String?   @map("on_behalf_of") // set when a staff member acts under a support grant
+  businessId String?   @map("business_id") // the tenant the action touched
+  action     String // e.g. "product.create"
+  resource   String // e.g. "product"
+  resourceId String?   @map("resource_id")
+  before     Json?
+  after      Json?
+  createdAt  DateTime  @default(now())
+
+  @@index([businessId, createdAt])
+  @@map("audit_log")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Domain — vertical slice. Tenant-scoped; forced RLS on business_id.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A product listing owned by one (canSell) business — the supplier's catalogue.
+// Tenant-scoped: business_id is mapped for the RLS policy; other columns keep their
+// default (camelCase) physical names, matching the rest of the schema.
+model Product {
+  id          String   @id @default(cuid())
+  businessId  String   @map("business_id")
+  name        String
+  sku         String
+  category    String
+  description String?
+  price       Float
+  stock       Int      @default(0)
+  images      String[]
+  createdAt   DateTime @default(now())
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  // SKU is unique within a business, not globally — two suppliers may reuse a code.
+  @@unique([businessId, sku])
+  @@index([businessId])
+  @@map("products")
 }
