@@ -1,0 +1,165 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+# A newer pull-request push cancels the older run: no point burning runners on a
+# commit that has already been superseded. Pushes to a branch queue instead, because
+# a run on main may be in the middle of migrating the production database.
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    # A real Postgres, not a mock. The whole tenant-isolation design rests on RLS,
+    # and RLS cannot be tested without a database that enforces it — check:rls and
+    # the isolation e2e suite are the two things most worth having in CI.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: propanet_owner
+          POSTGRES_PASSWORD: propanet_ci_password
+          POSTGRES_DB: propanet_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U propanet_owner -d propanet_db"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # The app connects as the unprivileged role so forced RLS actually binds;
+      # migrations and the seed run as the owner. Mirrors production exactly — CI
+      # running as a superuser would silently pass tests that production fails.
+      DATABASE_URL: postgresql://propanet_app:propanet_ci_password@localhost:5432/propanet_db
+      MIGRATE_DATABASE_URL: postgresql://propanet_owner:propanet_ci_password@localhost:5432/propanet_db
+      JWT_SECRET: ci-only-secret-value-at-least-32-characters-long
+      NODE_ENV: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: yarn prisma generate
+
+      - name: Lint
+        run: yarn lint --no-fix
+
+      - name: Build
+        run: yarn build
+
+      - name: Unit tests
+        run: yarn test
+
+      - name: Provision the application database role
+        # Creates propanet_app (NOSUPERUSER, NOBYPASSRLS) — the role the app and the
+        # e2e suite connect as.
+        run: |
+          PGPASSWORD=propanet_ci_password psql \
+            -h localhost -U propanet_owner -d propanet_db \
+            -v app_password=propanet_ci_password \
+            -v dbname=propanet_db \
+            -f prisma/security/roles.sql
+
+      - name: Apply migrations
+        run: yarn db:migrate:deploy
+
+      - name: Seed permissions and role templates
+        run: yarn db:seed
+
+      - name: Re-grant table privileges to the app role
+        # `ALTER DEFAULT PRIVILEGES` in roles.sql only covers objects created AFTER
+        # it ran. Migrations applied above created new tables, so grant explicitly
+        # rather than relying on ordering.
+        run: |
+          PGPASSWORD=propanet_ci_password psql \
+            -h localhost -U propanet_owner -d propanet_db \
+            -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO propanet_app;" \
+            -c "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO propanet_app;"
+
+      - name: Schema matches migrations
+        # Fails if prisma/schema.prisma and the migration history disagree — drift
+        # that would otherwise be swept into the next unrelated `migrate dev`.
+        run: yarn prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+
+      - name: RLS coverage gate
+        # Fails the build if any business-scoped table lost forced RLS or a policy.
+        run: yarn check:rls
+
+      - name: Isolation and RBAC e2e
+        run: yarn test:e2e
+
+  # Production release: migrate the database, then deploy exactly the commit that just
+  # passed. Render never deploys on push (render.yaml: autoDeployTrigger off), so this
+  # job is the only way new API code goes live, and it always goes after its schema.
+  #
+  # Pushes to main only. Pull requests — forks included — never reach this job, and
+  # its secrets live in the `production` environment, which should be limited to main
+  # (Settings → Environments → production → Deployment branches).
+  release:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    # One release at a time, and never cancelled halfway through a migration.
+    concurrency:
+      group: production-release
+      cancel-in-progress: false
+
+    env:
+      # The Supabase owner connection (postgres.<project-ref> through the session
+      # pooler): migrations need DDL. It is never given to the running API.
+      MIGRATE_DATABASE_URL: ${{ secrets.MIGRATE_DATABASE_URL }}
+      # Render → propanet-api → Settings → Deploy Hook. Treat it like a password.
+      RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+
+    steps:
+      - name: Check the release is configured
+        id: configured
+        # Until both secrets exist, skip with a warning rather than fail every push.
+        run: |
+          if [ -z "$MIGRATE_DATABASE_URL" ] || [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::warning::Release skipped: add MIGRATE_DATABASE_URL and RENDER_DEPLOY_HOOK_URL to the 'production' environment."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.configured.outputs.ready == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.configured.outputs.ready == 'true'
+        with:
+          node-version: 22
+          cache: yarn
+
+      - name: Install dependencies
+        if: steps.configured.outputs.ready == 'true'
+        run: yarn install --frozen-lockfile
+
+      - name: Apply database migrations
+        # The running API keeps serving the old code meanwhile, so a migration must
+        # leave the schema usable by the previous release (add first, remove later).
+        if: steps.configured.outputs.ready == 'true'
+        run: yarn db:migrate:deploy
+
+      - name: Deploy this commit to Render
+        if: steps.configured.outputs.ready == 'true'
+        # `ref` pins the deploy to the commit CI tested, not whatever main is by now.
+        run: curl --fail --silent --show-error --request POST --output /dev/null "${RENDER_DEPLOY_HOOK_URL}&ref=${GITHUB_SHA}"
