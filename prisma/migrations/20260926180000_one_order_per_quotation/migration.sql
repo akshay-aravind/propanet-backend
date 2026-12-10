@@ -1,0 +1,22 @@
+-- One quotation raises at most one order.
+--
+-- Accepting a quotation awards its RFQ with a compare-and-set (UPDATE … WHERE status
+-- IN ('OPEN','QUOTED')), and that is what stops two concurrent accepts from both
+-- creating an order today — proven by the "awards an RFQ to exactly one quotation"
+-- e2e test. But that guarantee belongs to one code path. Any later path that raises
+-- an order from a quotation (a staff re-raise after a cancellation, a re-opened RFQ)
+-- would bypass it silently. The unique index makes it the database's invariant.
+--
+-- NULL quotation_id (every catalogue order) never collides: Postgres treats NULLs as
+-- distinct in a unique index.
+--
+-- This refuses to build if duplicates already exist, which is the correct outcome:
+-- find them with
+--   SELECT quotation_id, count(*) FROM orders
+--   WHERE quotation_id IS NOT NULL GROUP BY 1 HAVING count(*) > 1;
+-- and resolve them by hand first.
+--
+-- On a large live table, build it by hand first with
+--   CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "orders_quotation_id_key" ON "orders"("quotation_id");
+-- and this migration becomes a no-op.
+CREATE UNIQUE INDEX IF NOT EXISTS "orders_quotation_id_key" ON "orders"("quotation_id");

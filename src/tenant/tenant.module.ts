@@ -1,12 +1,24 @@
 import { Global, Module } from '@nestjs/common';
 import { TenantContextService } from './tenant-context.service';
 import { TenantDbService } from './tenant-db.service';
+import { PlatformContextService } from './platform-context.service';
+import { PlatformDbService } from './platform-db.service';
 
-// Global: tenant context + the withTenant() accessor are needed across every
-// business-scoped module.
+// Global: the request-scoped context holders and the two DB accessors (tenant plane
+// and platform plane) are needed across every module that touches data.
 @Global()
 @Module({
-  providers: [TenantContextService, TenantDbService],
-  exports: [TenantContextService, TenantDbService],
+  providers: [
+    TenantContextService,
+    TenantDbService,
+    PlatformContextService,
+    PlatformDbService,
+  ],
+  exports: [
+    TenantContextService,
+    TenantDbService,
+    PlatformContextService,
+    PlatformDbService,
+  ],
 })
 export class TenantModule {}

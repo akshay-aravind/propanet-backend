@@ -5,6 +5,14 @@ import { AuthResource, can } from './can';
 import { Grant, RoleScope } from './grant';
 
 /**
+ * Most grants held in memory at once. Entries are small, but the key space is every
+ * membership times every permsVersion it ever had, so an unbounded map only grows for
+ * the life of the process. Past this size the oldest entry is dropped; a dropped
+ * grant is simply re-resolved (one query) on its next use.
+ */
+const MAX_CACHED_GRANTS = 10_000;
+
+/**
  * Resolves and caches authorization grants, and is the entry point services use to
  * ask "may the current caller do X". Permission lists are never put in the JWT, so
  * a revoked permission takes effect on the next request — the token carries only a
@@ -47,6 +55,11 @@ export class AuthzService {
       ctx.businessId,
       ctx.permsVersion,
     );
+    // A Map iterates in insertion order, so its first key is the oldest entry.
+    if (this.cache.size >= MAX_CACHED_GRANTS) {
+      const [oldest] = this.cache.keys();
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
     this.cache.set(key, grant);
     return grant;
   }

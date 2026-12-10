@@ -1,101 +1,94 @@
-import {
-  ConflictException,
-  Injectable,
-  InternalServerErrorException,
-} from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import * as crypto from 'node:crypto';
+import { TenantContextService } from '../tenant/tenant-context.service';
 import { TenantDbService } from '../tenant/tenant-db.service';
 import { AuditService } from '../common/audit/audit.service';
-import { CreateBusinessDto } from './dto/create-business.dto';
-import { slugify } from '../common/slug';
+import { UpdateBusinessDto } from './dto/update-business.dto';
 
-// The system role every business owner is bootstrapped with. Seeded as a template
-// (businessId = null) — see prisma/seed.ts.
-const OWNER_ROLE_NAME = 'Owner';
+// The tenant's own view of itself. `canBuy`/`canSell`/`status` are readable (the UI
+// needs them to choose a workspace) but not writable here — see UpdateBusinessDto.
+const BUSINESS_FIELDS = {
+  id: true,
+  name: true,
+  slug: true,
+  legalName: true,
+  taxId: true,
+  contactEmail: true,
+  contactPhone: true,
+  addressLine1: true,
+  addressLine2: true,
+  city: true,
+  country: true,
+  postalCode: true,
+  canBuy: true,
+  canSell: true,
+  status: true,
+  createdAt: true,
+} satisfies Prisma.BusinessSelect;
 
 /**
- * Onboarding. Creating a business is an identity-plane action — it happens before
- * the caller has a tenant token — so it runs under runWithBusiness() with a freshly
- * generated id, which sets app.business_id so the business + owner membership INSERTs
- * satisfy their RLS WITH CHECK clauses. Business, membership and owner-role grant are
- * created together in one transaction.
+ * A tenant's view of itself: read the trading profile, edit the parts a customer is
+ * allowed to edit.
+ *
+ * Creating a business does NOT live here. Propanet onboards its own customers — see
+ * PlatformProvisioningService — so on this plane a business is something that already
+ * exists by the time anyone can authenticate against it.
  */
 @Injectable()
 export class BusinessesService {
   constructor(
+    private readonly context: TenantContextService,
     private readonly tenantDb: TenantDbService,
     private readonly audit: AuditService,
   ) {}
 
-  async createBusiness(userId: string, dto: CreateBusinessDto) {
-    const businessId = crypto.randomUUID();
-    const slug = dto.slug ?? slugify(dto.name);
+  /**
+   * The caller's own business. No id parameter, by design — the business comes from
+   * the tenant token, so there is no `/businesses/:id` for a tenant to probe.
+   */
+  async getOwn() {
+    const businessId = this.context.getRequired().businessId;
 
-    try {
-      return await this.tenantDb.runWithBusiness(businessId, async (tx) => {
-        const business = await tx.business.create({
-          data: {
-            id: businessId,
-            name: dto.name,
-            slug,
-            canBuy: dto.canBuy ?? false,
-            canSell: dto.canSell ?? false,
-            status: 'ACTIVE',
-          },
-          select: {
-            id: true,
-            name: true,
-            slug: true,
-            canBuy: true,
-            canSell: true,
-          },
-        });
+    const business = await this.tenantDb.withTenant((tx) =>
+      tx.business.findFirst({
+        where: { id: businessId },
+        select: BUSINESS_FIELDS,
+      }),
+    );
+    if (!business) throw new NotFoundException('Business not found');
+    return business;
+  }
 
-        const membership = await tx.membership.create({
-          data: { userId, businessId, status: 'ACTIVE' },
-          select: { id: true },
-        });
+  /**
+   * Update the trading profile. Capability and standing are deliberately not
+   * updatable here (see UpdateBusinessDto) — a tenant cannot grant itself the right
+   * to sell, or lift its own suspension.
+   */
+  async updateOwn(dto: UpdateBusinessDto) {
+    const businessId = this.context.getRequired().businessId;
 
-        const ownerRole = await tx.role.findFirst({
-          where: { name: OWNER_ROLE_NAME, businessId: null },
-          select: { id: true },
-        });
-        if (!ownerRole) {
-          // The template seed hasn't run — a deployment/config error, not user error.
-          throw new InternalServerErrorException(
-            'Owner role template missing — run the permission/role seed.',
-          );
-        }
-
-        await tx.membershipRole.create({
-          data: {
-            membershipId: membership.id,
-            roleId: ownerRole.id,
-            businessId,
-          },
-        });
-
-        await this.audit.record(tx, {
-          actorType: 'user',
-          actorId: userId,
-          businessId,
-          action: 'business.create',
-          resource: 'business',
-          resourceId: businessId,
-          after: { name: business.name, slug: business.slug },
-        });
-
-        return { business, membershipId: membership.id };
+    return this.tenantDb.withTenant(async (tx) => {
+      const before = await tx.business.findFirst({
+        where: { id: businessId },
+        select: BUSINESS_FIELDS,
       });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        throw new ConflictException('A business with that slug already exists');
-      }
-      throw error;
-    }
+      if (!before) throw new NotFoundException('Business not found');
+
+      const business = await tx.business.update({
+        where: { id: businessId },
+        data: dto,
+        select: BUSINESS_FIELDS,
+      });
+
+      await this.audit.logTenantAction(tx, {
+        action: 'business.update',
+        resource: 'business',
+        resourceId: businessId,
+        before,
+        after: business,
+      });
+
+      return business;
+    });
   }
 }

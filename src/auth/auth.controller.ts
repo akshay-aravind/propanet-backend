@@ -9,7 +9,6 @@ import {
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
-import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { ExchangeTokenDto } from './dto/exchange-token.dto';
 import { RefreshDto } from './dto/refresh.dto';
@@ -19,17 +18,16 @@ import type { IdentityPrincipal } from './auth-request';
 
 /**
  * Identity-plane endpoints. These sit under /auth (not /api/v1) — they establish
- * "who", before any business is chosen. Login/register are rate-limited.
+ * "who", before any business is chosen. Login is rate-limited.
+ *
+ * There is deliberately no `register`. Propanet is a closed marketplace: a person
+ * gets a login because a staff member created one for them
+ * (POST /platform/v1/businesses/:id/users), and a company that wants in fills in the
+ * public contact form (POST /access-requests) instead.
  */
 @Controller('auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
-
-  @Post('register')
-  @Throttle({ default: { limit: 5, ttl: 60_000 } })
-  register(@Body() dto: RegisterDto) {
-    return this.authService.register(dto);
-  }
 
   @Post('login')
   @HttpCode(HttpStatus.OK)

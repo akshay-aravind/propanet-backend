@@ -23,6 +23,8 @@ describe('AuthzService grant cache', () => {
       businessId: 'b1',
       membershipId: 'm1',
       permsVersion: 1,
+      canBuy: true,
+      canSell: false,
     };
 
     // Each membershipRole row → role.permissions[].permissionCode

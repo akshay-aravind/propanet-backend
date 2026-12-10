@@ -1,24 +1,24 @@
 import {
   Body,
   Controller,
-  Delete,
   Get,
   Param,
   Patch,
-  Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
 import { ProductsService } from './products.service';
-import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ListProductsQueryDto } from './dto/list-products.dto';
+import { SetPublishedDto } from './dto/set-published.dto';
 import { TenantAuthGuard } from '../auth/guards/tenant-auth.guard';
 import { PermissionGuard } from '../authz/permission.guard';
 import { RequirePermission } from '../authz/require-permission.decorator';
 
 /**
- * Tenant-scoped product catalogue. The business is derived from the JWT (via the
+ * A supplier's products: the ones Propanet has assigned it. There is no create or
+ * delete here — a supplier asks for a new product through /api/v1/product-requests,
+ * and archives one it no longer sells. Tenant-scoped: The business is derived from the JWT (via the
  * tenant middleware) and never appears in the URL — `/api/v1/products/:id`, not
  * `/businesses/:businessId/products/:id`, which would be an IDOR waiting to happen.
  */
@@ -26,12 +26,6 @@ import { RequirePermission } from '../authz/require-permission.decorator';
 @UseGuards(TenantAuthGuard, PermissionGuard)
 export class ProductsController {
   constructor(private readonly productsService: ProductsService) {}
-
-  @Post()
-  @RequirePermission('product.create')
-  create(@Body() dto: CreateProductDto) {
-    return this.productsService.create(dto);
-  }
 
   @Get()
   @RequirePermission('product.read')
@@ -51,9 +45,13 @@ export class ProductsController {
     return this.productsService.update(id, dto);
   }
 
-  @Delete(':id')
-  @RequirePermission('product.delete')
-  remove(@Param('id') id: string) {
-    return this.productsService.remove(id);
+  /**
+   * Listing/unlisting is gated by its own permission: a Warehouse role may correct
+   * stock levels all day without being able to put a price in front of the market.
+   */
+  @Patch(':id/listing')
+  @RequirePermission('product.publish')
+  setPublished(@Param('id') id: string, @Body() dto: SetPublishedDto) {
+    return this.productsService.setPublished(id, dto.published);
   }
 }

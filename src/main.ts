@@ -1,38 +1,29 @@
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { configureApp } from './app.setup';
 
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+async function bootstrap(): Promise<void> {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    bufferLogs: true,
+  });
+  const logger = new Logger('Bootstrap');
 
-  // Security headers.
-  app.use(helmet());
+  configureApp(app);
+
+  // Drain in-flight work and close the database pool on SIGTERM instead of dropping
+  // connections mid-transaction. Without this a rolling deploy fails live requests.
+  app.enableShutdownHooks();
 
   const config = app.get(ConfigService);
-
-  // Browser SPA access. Origins are an explicit allow-list from config (default: the
-  // Vite dev server). Auth is Bearer-token, so we don't enable credentialed cookies.
-  app.enableCors({
-    origin: config.get<string[]>('corsOrigins'),
-    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
-  });
-
-  // Validate and shape every request body/query/param before it reaches a handler.
-  // whitelist + forbidNonWhitelisted strip/deny unexpected fields; transform enables
-  // DTO type coercion (e.g. numeric query params).
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: false },
-    }),
-  );
-
   const port = config.get<number>('port') ?? 4000;
   await app.listen(port);
+
+  logger.log(
+    `Propanet API listening on :${port} (${config.get<string>('nodeEnv')})`,
+  );
 }
+
 void bootstrap();

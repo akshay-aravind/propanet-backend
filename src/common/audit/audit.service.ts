@@ -13,7 +13,10 @@ export interface TenantAuditEntry {
 export interface AuditRecord extends TenantAuditEntry {
   actorType: ActorType;
   actorId: string;
-  businessId: string;
+  // Null for a platform-plane event that touched no tenant — creating a staff
+  // account, triaging an access request. The column is nullable by design, and the
+  // audit_log insert policy admits a null business_id only under a platform actor.
+  businessId: string | null;
   onBehalfOf?: string;
 }
 

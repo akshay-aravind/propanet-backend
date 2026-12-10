@@ -1,0 +1,66 @@
+# Propanet — local development stack.
+#
+#   docker compose up -d db      # just Postgres, if you run the API with yarn start:dev
+#   docker compose up --build    # the whole stack
+#
+# First run, in order:
+#   docker compose up -d db
+#   psql "$MIGRATE_DATABASE_URL" -v app_password=... -v dbname=propanet_db \
+#        -f prisma/security/roles.sql
+#   yarn db:migrate:deploy && yarn db:seed && yarn check:rls
+#   yarn staff:create --email you@propanet.ae --role "Platform Admin"
+#
+# See README.md for the full walkthrough.
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: propanet-db
+    restart: unless-stopped
+    environment:
+      # Development credentials only. Production gets its password from a secret
+      # store, never from a file in the repository.
+      POSTGRES_USER: propanet_owner
+      POSTGRES_PASSWORD: propanet_dev_password
+      POSTGRES_DB: propanet_db
+    ports:
+      # Exposed so `yarn db:migrate`, psql and check:rls can reach it from the host.
+      - '5432:5432'
+    volumes:
+      - propanet_db_data:/var/lib/postgresql/data
+    healthcheck:
+      # `depends_on: condition: service_healthy` below waits on this, so the API
+      # never races Postgres' first-boot initialisation.
+      test: ['CMD-SHELL', 'pg_isready -U propanet_owner -d propanet_db']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      # Named explicitly so `docker compose up` cannot pick up a half-built stage.
+      target: runtime
+    container_name: propanet-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      # The app connects as the non-superuser role (no BYPASSRLS) — that is what
+      # makes FORCE RLS actually bind. Provision it with prisma/security/roles.sql.
+      DATABASE_URL: postgresql://propanet_app:propanet_app_password@db:5432/propanet_db
+      # Migrations and the seed run as the owner.
+      MIGRATE_DATABASE_URL: postgresql://propanet_owner:propanet_dev_password@db:5432/propanet_db
+      # Development value. Production MUST supply a real secret — config validation
+      # refuses to boot in production with anything shorter than 32 characters.
+      JWT_SECRET: local-development-secret-not-for-production-use
+      CORS_ORIGINS: http://localhost:5173
+      TAX_RATE: '0.05'
+    ports:
+      - '4000:4000'
+
+volumes:
+  propanet_db_data:

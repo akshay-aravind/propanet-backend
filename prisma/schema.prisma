@@ -47,6 +47,23 @@ enum EmployeeStatus {
   SUSPENDED
 }
 
+// What a prospect says they want to do on Propanet. Recorded on an access request
+// so staff know which capabilities to grant when they onboard the business.
+enum AccessInterest {
+  BUY
+  SELL
+  BOTH
+}
+
+// Where a request has got to in the onboarding pipeline. Terminal states are
+// APPROVED (the business now exists) and REJECTED.
+enum AccessRequestStatus {
+  NEW
+  CONTACTED
+  APPROVED
+  REJECTED
+}
+
 // Who performed an audited action. A staff member acting under a support grant is
 // recorded as actorType=employee with onBehalfOf=<businessId> — never as a user.
 enum ActorType {
@@ -54,6 +71,163 @@ enum ActorType {
   employee
   service_account
   system
+}
+
+// ── Domain enums ──────────────────────────────────────────────────────────────
+
+// The supplier's own intent for a listing. Distinct from Product.listed, which is
+// the platform's computed verdict and the only thing marketplace RLS reads.
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+// Propanet's own intent for a catalogue product. Distinct from CatalogProduct.listed,
+// the computed flag the buyer RLS policy reads (a boolean on purpose: enum equality
+// is not LEAKPROOF, so a policy on `status` could not share an index with the
+// storefront's filters).
+enum CatalogProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+// How Propanet arrived at a selling price. The price itself is always STORED — it is
+// never recomputed from a supplier's cost at read time — so this records the method
+// and its parameter for the next person repricing, not a formula the buyer depends on.
+enum PricingMethod {
+  MANUAL // pricingValue is the price
+  MARKUP_PERCENT // price = cost × (1 + value/100)
+  MARGIN_PERCENT // price = cost / (1 − value/100)
+  FIXED_MARKUP // price = cost + value
+}
+
+enum RfqStatus {
+  DRAFT
+  OPEN // published to Propanet; Propanet is sourcing prices
+  QUOTED // Propanet has sent the buyer a quote
+  AWARDED // the buyer accepted Propanet's quote; an order exists
+  CANCELLED
+  EXPIRED
+}
+
+// A SUPPLIER's quotation to Propanet. The buyer never sees these: it is the input to
+// Propanet's own quote (BuyerQuoteStatus below), not an offer to the buyer.
+enum QuotationStatus {
+  DRAFT
+  SUBMITTED // in front of Propanet
+  ACCEPTED // Propanet sourced the awarded request from it
+  REJECTED
+  WITHDRAWN
+  EXPIRED
+}
+
+// PROPANET's quote to a buyer. Each revision is its own row: what a buyer was shown
+// is never rewritten, and accepting a replaced revision fails instead of silently
+// accepting different prices.
+enum BuyerQuoteStatus {
+  DRAFT // Propanet's working copy; invisible to the buyer
+  SENT
+  ACCEPTED
+  REJECTED
+  WITHDRAWN
+  SUPERSEDED // a newer revision was sent
+  EXPIRED
+}
+
+// Propanet's purchase order to the supplier fulfilling one buyer order. The shared
+// steps use the order's names so the buyer order can follow its purchase order.
+enum PurchaseOrderStatus {
+  ISSUED
+  CONFIRMED
+  PACKED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  DECLINED // the supplier cannot fulfil it; the order goes back to routing
+  CANCELLED
+}
+
+// What Propanet owes a supplier for a delivered purchase order.
+enum PayableStatus {
+  OPEN
+  PAID
+  VOID
+}
+
+// Where one share of an order line stands in Propanet's sourcing. A share is
+// planned from the live offers at the offer's cost (at checkout, after a supplier
+// declines, or by staff re-planning) and sent on a purchase order at once; staff may
+// instead agree a cost with a supplier by hand (VERIFIED). Re-planning never
+// edits a share: it supersedes it and plans a new one, so what was planned at order
+// time stays on record beside what was verified and what was bought.
+// A supplier's request to supply a product. Suppliers do not create offers: they ask,
+// and Propanet decides — adding the supplier to a product already in the catalogue,
+// or creating a new catalogue product for it.
+enum ProductRequestStatus {
+  PENDING // waiting for Propanet
+  APPROVED // the supplier now supplies a catalogue product (offer_id)
+  REJECTED // Propanet declined it (decision_note says why)
+  WITHDRAWN // the supplier took it back before a decision
+}
+
+enum AllocationStatus {
+  PLANNED // from the live offers, at the offer's cost to Propanet
+  VERIFIED // a cost staff agreed with the supplier by hand
+  SUPERSEDED // replaced by a newer plan, or declined by the supplier
+}
+
+// What a share was planned from.
+enum AllocationOrigin {
+  CHECKOUT // the cheapest allocation at the moment the buyer placed the order
+  QUOTE // the supplier quotation an accepted Propanet quote was priced from
+  STAFF // re-planned by Propanet staff
+  SYSTEM // re-sourced automatically, after a supplier declined its share
+}
+
+// A change to the price of a buyer's placed order, proposed by Propanet. The buyer
+// decides; nothing changes on the order until it accepts.
+enum PriceRevisionStatus {
+  PROPOSED
+  ACCEPTED
+  REJECTED
+  WITHDRAWN
+}
+
+// Durable background work (the outbox). RUNNING carries a lease so a crashed worker's
+// job is picked up again once the lease lapses.
+enum WorkStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+}
+
+// The order lifecycle. Mirrors the product's existing pipeline — ASSIGNED is the
+// step where Propanet routes a placed order to the supplier that will fulfil it.
+enum OrderStatus {
+  DRAFT
+  SUBMITTED
+  ASSIGNED
+  CONFIRMED
+  PACKED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PAID
+  UNPAID
+  OVERDUE
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PAID
+  OVERDUE
+  VOID
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,6 +239,7 @@ enum ActorType {
 model User {
   id        String     @id @default(cuid())
   email     String     @unique
+  name      String? // as entered by the Propanet staff member who created the account
   password  String // bcrypt hash
   status    UserStatus @default(ACTIVE)
   createdAt DateTime   @default(now())
@@ -86,6 +261,27 @@ model Business {
   canSell   Boolean        @default(false) @map("can_sell")
   status    BusinessStatus @default(ACTIVE)
   createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  // Trading profile. Optional because onboarding asks only for a name — a business
+  // completes this before it can transact (shipping needs an address, billing a
+  // tax id). Kept on the tenant root rather than a side table: every field here is
+  // about the business itself, and all of it is read on nearly every order.
+  legalName    String? @map("legal_name")
+  taxId        String? @map("tax_id")
+  contactEmail String? @map("contact_email")
+  contactPhone String? @map("contact_phone")
+  addressLine1 String? @map("address_line1")
+  addressLine2 String? @map("address_line2")
+  city         String?
+  country      String?
+  postalCode   String? @map("postal_code")
+
+  // The catalogue categories this business may buy from. Empty means the whole
+  // catalogue. Set by Propanet only (PlatformOversightService), never by the tenant:
+  // every buyer read of catalog_products goes through buyerCatalogScope(), which
+  // narrows `listed` products to these categories.
+  catalogCategories String[] @default([]) @map("catalog_categories")
 
   parent   Business?  @relation("BusinessHierarchy", fields: [parentId], references: [id])
   children Business[] @relation("BusinessHierarchy")
@@ -94,6 +290,38 @@ model Business {
   roles         Role[]
   products      Product[]
   supportGrants SupportAccessGrant[]
+
+  // Buyer-side, single-tenant.
+  procurementList ProcurementListItem[]
+  cartItems       CartItem[]
+  orderBuyerNotes OrderBuyerNote[]
+
+  // Named relations because a business can sit on either side of the market —
+  // Prisma needs the sides told apart.
+  rfqsRaised         Rfq[]           @relation("RfqBuyer")
+  rfqInvitesAsBuyer  RfqInvitation[] @relation("RfqInviteBuyer")
+  rfqInvitesReceived RfqInvitation[] @relation("RfqInviteSupplier")
+  quotationsReceived Quotation[]     @relation("QuotationBuyer")
+  quotationsGiven    Quotation[]     @relation("QuotationSupplier")
+
+  // Propanet → buyer (the sale). Buyer-owned; no supplier appears on any of these.
+  buyerQuotes      BuyerQuote[]
+  ordersPlaced     Order[]          @relation("OrderBuyer")
+  invoicesReceived Invoice[]        @relation("InvoiceBuyer")
+  invoicePayments  InvoicePayment[]
+
+  // Supplier → Propanet (the purchase). Supplier-owned; no buyer appears on these.
+  purchaseOrders   PurchaseOrder[]
+  payables         SupplierPayable[]
+  supplierPayments SupplierPayment[]
+  quoteSources     BuyerQuoteSource[]
+
+  // Propanet's sourcing plan for buyer orders (platform-owned; names the supplier).
+  allocations     OrderLineAllocation[]
+  // Propanet's proposed changes to a buyer's order price (buyer-owned).
+  priceRevisions  OrderPriceRevision[]
+  // A supplier's requests to supply a product (supplier-owned).
+  productRequests ProductRequest[]
 
   @@map("businesses")
 }
@@ -259,22 +487,65 @@ model EmployeeRole {
 }
 
 // The ONLY way staff reach tenant data: time-boxed, ticket-coded, read-only by
-// default, surfaced in the tenant's own audit feed. (Schema now; enforced later.)
+// default, readable by the tenant itself (GET /api/v1/support-grants).
+//
+// A write grant needs a SECOND staff member's approval before it can be used: one
+// person must not be able to open themselves write access to a customer's account.
+// `approved_by <> employee_id` is also a CHECK constraint, so no code path can
+// approve its own request.
 model SupportAccessGrant {
-  id         String   @id @default(cuid())
-  employeeId String   @map("employee_id")
-  businessId String   @map("business_id")
+  id         String    @id @default(cuid())
+  employeeId String    @map("employee_id")
+  businessId String    @map("business_id")
   reason     String
-  ticketRef  String   @map("ticket_ref")
-  readOnly   Boolean  @default(true) @map("read_only")
-  expiresAt  DateTime @map("expires_at")
-  createdAt  DateTime @default(now())
+  ticketRef  String    @map("ticket_ref")
+  readOnly   Boolean   @default(true) @map("read_only")
+  expiresAt  DateTime  @map("expires_at")
+  approvedBy String?   @map("approved_by") // employee id; plain text, like audit actors
+  approvedAt DateTime? @map("approved_at")
+  createdAt  DateTime  @default(now())
 
   employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
 
   @@index([businessId])
   @@map("support_access_grants")
+}
+
+// A request to join Propanet, submitted from the public contact form.
+//
+// Propanet is a closed marketplace: there is no self-serve signup, so this is the
+// only way a company that is not yet a customer can reach the platform. It is NOT
+// an account and grants nothing — a staff member reads it, talks to the company,
+// and then provisions a Business and its first user by hand.
+//
+// Platform-plane: no business_id, because no business exists yet. It carries its own
+// RLS policies instead (public INSERT, staff-only SELECT/UPDATE) so prospect contact
+// details are never readable from a tenant context. See prisma/security/rls.sql.
+model AccessRequest {
+  id                  String              @id @default(cuid())
+  companyName         String              @map("company_name")
+  contactName         String              @map("contact_name")
+  email               String
+  phone               String?
+  country             String?
+  interest            AccessInterest      @default(BUY)
+  message             String?
+  status              AccessRequestStatus @default(NEW)
+  // Free-text triage notes, staff-only. The prospect never sees this.
+  staffNotes          String?             @map("staff_notes")
+  handledBy           String?             @map("handled_by") // employee id, set on the first status change
+  handledAt           DateTime?           @map("handled_at")
+  // Set when this request is what produced a business, so the onboarding funnel can
+  // be followed end to end. Deliberately NOT called business_id: this table is not
+  // business-scoped, and a column by that name would read as a tenant scope to both
+  // check:rls and the next person. Not a foreign key either — the record of the
+  // request outlives the business it created.
+  onboardedBusinessId String?             @map("onboarded_business_id")
+  createdAt           DateTime            @default(now())
+
+  @@index([status, createdAt])
+  @@map("access_requests")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -295,32 +566,1039 @@ model AuditLog {
   createdAt  DateTime  @default(now())
 
   @@index([businessId, createdAt])
+  // One document's history, for the staff audit feed.
+  @@index([resourceId, createdAt(sort: Desc)])
   @@map("audit_log")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Domain — vertical slice. Tenant-scoped; forced RLS on business_id.
+// Domain — the commercial model.
+//
+// Propanet is the MERCHANT OF RECORD. It buys from suppliers and sells to buyers,
+// and those are two separate relationships with separate documents:
+//
+//   Supplier ─ offer (Product) ─ quotation ─ purchase order ─ payable ─ payment
+//                                   ▲ Propanet sources and prices ▼
+//   Buyer    ─ catalogue product ─ quote ─ order ─ invoice ─ payment
+//
+// A buyer-side table never carries a supplier id or a supplier cost, and a
+// supplier-side table never carries Propanet's selling price. The two sides meet only
+// in Propanet's own tables (catalog_product_sourcing, buyer_quote_sources,
+// purchase_orders.order_id), which the buyer cannot read at all.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// A product listing owned by one (canSell) business — the supplier's catalogue.
-// Tenant-scoped: business_id is mapped for the RLS policy; other columns keep their
-// default (camelCase) physical names, matching the rest of the schema.
+// A SUPPLIER OFFER: what one supplier will sell Propanet, at what cost, in what
+// quantity. Owned by the supplier (business_id); nobody else's tenant context can
+// read it — buyers shop CatalogProduct, never this.
+//
+// Named Product for history: it was the buyer-facing listing before Propanet had a
+// catalogue of its own, and the supplier's workspace still calls it their product.
+// `price` is the supplier's price TO PROPANET — Propanet's cost, never the buyer's
+// price.
+//
+// Two visibility columns, deliberately distinct:
+//   * `status` — the SUPPLIER's intent (draft / published = offered / archived).
+//   * `listed` — the PLATFORM's computed verdict: offered, the supplier is ACTIVE and
+//     canSell, and the offer has not lapsed. Sourcing (routing, availability) reads
+//     only this. See products/listing.ts.
 model Product {
-  id          String   @id @default(cuid())
-  businessId  String   @map("business_id")
-  name        String
-  sku         String
-  category    String
-  description String?
-  price       Float
-  stock       Int      @default(0)
-  images      String[]
-  createdAt   DateTime @default(now())
+  id               String        @id @default(cuid())
+  businessId       String        @map("business_id")
+  name             String
+  sku              String // the supplier's own code — never shown to a buyer
+  category         String
+  description      String?
+  price            Float // the supplier's unit cost to Propanet
+  currency         String        @default("AED")
+  stock            Int           @default(0)
+  unit             String        @default("unit")
+  minOrderQuantity Int           @default(1) @map("min_order_quantity")
+  leadTimeDays     Int?          @map("lead_time_days")
+  // The offer lapses after this; a sweep takes lapsed offers out of sourcing.
+  validUntil       DateTime?     @map("valid_until")
+  images           String[]
+  status           ProductStatus @default(DRAFT)
+  listed           Boolean       @default(false) // platform-computed; never written by a tenant
+  // Propanet blocked this offer: it is not sourced whatever the supplier does, until
+  // Propanet unblocks it. The reason is shown to the supplier. Platform-written only.
+  blockedAt        DateTime?     @map("blocked_at")
+  blockedReason    String?       @map("blocked_reason")
+  blockedBy        String?       @map("blocked_by") // employee id
+  // Which Propanet product this offer supplies. Set by Propanet (sourcing), never by
+  // the supplier. Many offers may supply one catalogue product.
+  catalogProductId String?       @map("catalog_product_id")
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
 
-  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  business           Business                 @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  catalogProduct     CatalogProduct?          @relation(fields: [catalogProductId], references: [id], onDelete: SetNull)
+  quotationLines     QuotationLine[]
+  purchaseOrderLines PurchaseOrderLine[]
+  preferredFor       CatalogProductSourcing[]
+  sellPrice          CatalogOfferPrice?
+  allocations        OrderLineAllocation[]
+  requests           ProductRequest[]
 
   // SKU is unique within a business, not globally — two suppliers may reuse a code.
   @@unique([businessId, sku])
   @@index([businessId])
+  // Sourcing: every offer supplying a catalogue product.
+  @@index([catalogProductId])
+  // Routing candidates by category.
+  @@index([listed, category, createdAt(sort: Desc)])
+  // The staff offer list, newest first.
+  @@index([createdAt(sort: Desc)])
   @@map("products")
+}
+
+// A PROPANET PRODUCT: what the buyer sees and buys. Propanet-owned — its name,
+// description, images, code and price are Propanet's, not copied live from any
+// supplier — so nothing a supplier types or hosts reaches a buyer through it.
+//
+// `price` is Propanet's selling price (ex-VAT) for the first unit: the stored price
+// (CatalogOfferPrice) of the offer sourced first, kept current with availability. A
+// larger quantity may run past that offer's stock into dearer ones, so what a
+// quantity costs is priced per offer (src/sourcing/quantity-pricing.ts). Nothing is
+// derived from a supplier's cost at read time: a supplier repricing its offer never
+// moves what buyers are charged until Propanet reprices (see CatalogProductSourcing).
+//
+// `stock` is the combined availability of the listed offers supplying it, maintained
+// by Propanet whenever one of those offers changes — never a single supplier's figure.
+model CatalogProduct {
+  id          String               @id @default(cuid())
+  sku         String               @unique // Propanet's own code, e.g. "PN-000042"
+  name        String
+  category    String
+  description String?
+  unit        String               @default("unit")
+  images      String[]
+  // The product TEMPLATE: what identifies these goods, so a supplier asking to sell
+  // something can be matched to the product Propanet already sells. The barcode
+  // (GTIN/EAN) is the strongest match; brand and pack size the next.
+  brand          String?
+  packSize       String? @map("pack_size") // e.g. "12 × 500 ml"
+  gtin           String? // barcode, digits only
+  // Ordered label/value pairs: [{ "label": "Origin", "value": "UAE" }, …].
+  specifications Json?
+  status      CatalogProductStatus @default(DRAFT)
+  listed      Boolean              @default(false) // status = ACTIVE; the only column buyer RLS reads
+  price       Float                @default(0)
+  stock       Int                  @default(0)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  offers          Product[]
+  sourcing        CatalogProductSourcing?
+  cartedBy        CartItem[]
+  savedBy         ProcurementListItem[]
+  rfqLines        RfqLine[]
+  orderLines      OrderLine[]
+  buyerQuoteLines BuyerQuoteLine[]
+  offerPrices     CatalogOfferPrice[]
+  productRequests ProductRequest[]
+
+  // The storefront's browse paths, the same shapes products carried when buyers read
+  // them directly (docs/scalability.md): newest first, by price either way and by
+  // name, each with and without a category, with the `id` tie-breaker.
+  @@index([listed, createdAt(sort: Desc)])
+  @@index([listed, category, createdAt(sort: Desc)])
+  @@index([listed, price, id])
+  @@index([listed, category, price, id])
+  @@index([listed, name, id])
+  @@index([listed, category, name, id])
+  // Matching a supplier's request by barcode.
+  @@index([gtin])
+  // The staff catalogue lists every product, listed or not.
+  @@index([createdAt(sort: Desc)])
+  @@map("catalog_products")
+}
+
+// A SUPPLIER'S REQUEST TO SUPPLY A PRODUCT. Supplier-owned (business_id): the supplier
+// reads and withdraws its own; Propanet reads every one and decides.
+//
+// Suppliers sell only what Propanet has assigned them — an offer (products row) that
+// supplies a catalogue product. To sell something new, a supplier describes it here
+// with its own code and terms; staff either add the supplier to a catalogue product
+// that already exists (same product, another supplier) or create a new catalogue
+// product. Approval creates the supplier's offer (or, for a request made from an offer
+// that predates this flow, maps that offer) in the same transaction.
+//
+// `catalog_product_id` is Propanet's decision and is never returned to the supplier:
+// which of Propanet's products it supplies stays Propanet's (CLAUDE.md rule 11).
+model ProductRequest {
+  id               String               @id @default(cuid())
+  businessId       String               @map("business_id") // the supplier
+  requestedBy      String?              @map("requested_by") // user id; null when created by migration
+  name             String
+  sku              String // the supplier's own code for it
+  category         String
+  description      String?
+  unit             String               @default("unit")
+  brand            String?
+  packSize         String?              @map("pack_size")
+  gtin             String? // barcode, digits only
+  price            Float // the supplier's proposed cost to Propanet, per unit
+  stock            Int                  @default(0)
+  minOrderQuantity Int                  @default(1) @map("min_order_quantity")
+  leadTimeDays     Int?                 @map("lead_time_days")
+  note             String? // the supplier's note to Propanet
+  status           ProductRequestStatus @default(PENDING)
+  // Set on approval (or, for a legacy offer, at creation): the supplier's offer.
+  offerId          String?              @map("offer_id")
+  // Propanet's decision: the catalogue product the offer supplies. Never serialized
+  // to the supplier.
+  catalogProductId String?              @map("catalog_product_id")
+  decisionNote     String?              @map("decision_note") // shown to the supplier
+  decidedBy        String?              @map("decided_by") // employee id
+  decidedAt        DateTime?            @map("decided_at")
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  business       Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  offer          Product?        @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  catalogProduct CatalogProduct? @relation(fields: [catalogProductId], references: [id], onDelete: SetNull)
+
+  // The supplier's own list, newest first.
+  @@index([businessId, createdAt(sort: Desc)])
+  // The staff queue: pending first, oldest first.
+  @@index([status, createdAt])
+  @@index([offerId])
+  @@index([catalogProductId])
+  @@map("product_requests")
+}
+
+// Propanet's sourcing and pricing decision for one catalogue product. PLATFORM-ONLY:
+// it names a supplier offer and a supplier cost, so no tenant policy exists on it.
+model CatalogProductSourcing {
+  catalogProductId String        @id @map("catalog_product_id")
+  // Wins a tie between offers at the same cost. Price decides sourcing; this only
+  // breaks ties (then the offer id does), so no product is pinned to one supplier.
+  preferredOfferId String?       @map("preferred_offer_id")
+  pricingMethod    PricingMethod @default(MANUAL) @map("pricing_method")
+  pricingValue     Float         @map("pricing_value")
+  // The supplier cost the current price was derived from, at pricing time. Compared
+  // with live offer costs to show staff when a price has drifted from its basis.
+  costBasis        Float?        @map("cost_basis")
+  pricedAt         DateTime      @default(now()) @map("priced_at")
+  pricedBy         String        @map("priced_by") // employee id, or 'migration'
+
+  catalogProduct CatalogProduct @relation(fields: [catalogProductId], references: [id], onDelete: Cascade)
+  preferredOffer Product?       @relation(fields: [preferredOfferId], references: [id], onDelete: SetNull)
+
+  @@index([preferredOfferId])
+  @@map("catalog_product_sourcing")
+}
+
+// Propanet's selling price for units sourced from ONE supplier offer. PLATFORM-ONLY.
+//
+// A catalogue product is supplied by many offers at different costs and in limited
+// quantities. A buyer's quantity is allocated across the cheapest offers first
+// (src/sourcing/allocation.ts), and each share is sold at the price stored here for
+// its offer — so 150 units can be 100 at one price and 50 at the next, and the buyer
+// sees the average and the breakdown.
+//
+// The price is STORED, computed from the offer's cost by the product's pricing method
+// when staff price the product (or when an offer is mapped to it). It is never
+// recomputed from the live cost: a supplier repricing its offer changes which offer
+// is cheapest, but not what Propanet charges for any offer's units until staff
+// reprice. Kept off `products` deliberately — that row is the supplier's, and
+// Propanet's price must never sit on a row a supplier can read.
+model CatalogOfferPrice {
+  offerId          String   @id @map("offer_id")
+  catalogProductId String   @map("catalog_product_id")
+  price            Float // Propanet's price per unit sourced from this offer (ex-VAT)
+  costBasis        Float?   @map("cost_basis") // the offer's cost when this was priced
+  pricedAt         DateTime @default(now()) @map("priced_at")
+  pricedBy         String   @map("priced_by") // employee id, or 'migration'
+
+  offer          Product        @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  catalogProduct CatalogProduct @relation(fields: [catalogProductId], references: [id], onDelete: Cascade)
+
+  @@index([catalogProductId])
+  @@map("catalog_offer_prices")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Buyer-side procurement. Single-tenant: owned by the buying business.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The buyer's standing replenishment list ("My List") of Propanet products.
+model ProcurementListItem {
+  id               String   @id @default(cuid())
+  businessId       String   @map("business_id")
+  catalogProductId String   @map("catalog_product_id")
+  createdAt        DateTime @default(now())
+
+  business       Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  catalogProduct CatalogProduct @relation(fields: [catalogProductId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, catalogProductId])
+  @@index([businessId])
+  @@map("procurement_list_items")
+}
+
+// The buyer's working basket of Propanet products. Server-side so it survives
+// devices, and so quantities are re-priced from the live catalogue at checkout.
+model CartItem {
+  id               String   @id @default(cuid())
+  businessId       String   @map("business_id")
+  catalogProductId String   @map("catalog_product_id")
+  quantity         Int
+  updatedAt        DateTime @updatedAt
+
+  business       Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  catalogProduct CatalogProduct @relation(fields: [catalogProductId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, catalogProductId])
+  @@index([businessId])
+  @@map("cart_items")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Requests and quotations.
+//
+// A buyer asks PROPANET for prices (Rfq). Propanet invites suppliers to quote to it
+// (RfqInvitation → Quotation), chooses one, prices it, and sends the buyer its own
+// quote (BuyerQuote). The buyer never sees a supplier's quotation; the supplier never
+// sees Propanet's quote.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A buyer's request for pricing, raised against Propanet. Buyer-owned; an invited
+// supplier may read it (through its invitation) without learning who the buyer is.
+model Rfq {
+  id              String    @id @default(cuid())
+  reference       String    @unique // human-readable, e.g. "RFQ-00042"
+  buyerBusinessId String    @map("buyer_business_id")
+  createdByUserId String    @map("created_by_user_id")
+  status          RfqStatus @default(DRAFT)
+  title           String
+  notes           String?
+  neededBy        DateTime? @map("needed_by")
+  closesAt        DateTime? @map("closes_at")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  buyerBusiness Business        @relation("RfqBuyer", fields: [buyerBusinessId], references: [id], onDelete: Restrict)
+  lines         RfqLine[]
+  invitations   RfqInvitation[]
+  quotations    Quotation[]
+  buyerQuotes   BuyerQuote[]
+  orders        Order[]
+
+  @@index([buyerBusinessId, status])
+  // The staff request list, newest first.
+  @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("rfqs")
+}
+
+// A requested line. `catalogProductId` is set when the buyer raised it from the
+// catalogue; free-text `description` covers "I need something like this" requests.
+model RfqLine {
+  id               String  @id @default(cuid())
+  rfqId            String  @map("rfq_id")
+  buyerBusinessId  String  @map("buyer_business_id")
+  catalogProductId String? @map("catalog_product_id")
+  description      String
+  quantity         Int
+  unit             String  @default("unit")
+
+  rfq            Rfq             @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  catalogProduct CatalogProduct? @relation(fields: [catalogProductId], references: [id], onDelete: SetNull)
+  quoteLines     QuotationLine[]
+
+  @@index([rfqId])
+  @@map("rfq_lines")
+}
+
+// Propanet inviting one supplier to quote on an RFQ. This row is what makes the RFQ
+// visible to that supplier (see the rfqs policy in prisma/security/rls.sql).
+model RfqInvitation {
+  id                 String   @id @default(cuid())
+  rfqId              String   @map("rfq_id")
+  buyerBusinessId    String   @map("buyer_business_id")
+  supplierBusinessId String   @map("supplier_business_id")
+  invitedAt          DateTime @default(now()) @map("invited_at")
+
+  rfq              Rfq      @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  buyerBusiness    Business @relation("RfqInviteBuyer", fields: [buyerBusinessId], references: [id], onDelete: Cascade)
+  supplierBusiness Business @relation("RfqInviteSupplier", fields: [supplierBusinessId], references: [id], onDelete: Cascade)
+
+  @@unique([rfqId, supplierBusinessId])
+  @@index([supplierBusinessId])
+  @@map("rfq_invitations")
+}
+
+// A SUPPLIER's priced answer to an RFQ, addressed to Propanet. Supplier-owned: the
+// buyer's tenant context cannot read it (the buyer id stays on the row for Propanet's
+// own joins and is withheld from the supplier's view).
+//
+// Revised in place (one per supplier per RFQ), so `revision` counts the prices it has
+// carried. Propanet records the revision it priced a buyer quote from, and a quote
+// sourced from revision 2 cannot be fulfilled at revision 3's prices.
+model Quotation {
+  id                 String          @id @default(cuid())
+  reference          String          @unique // e.g. "QUO-00042"
+  rfqId              String          @map("rfq_id")
+  buyerBusinessId    String          @map("buyer_business_id")
+  supplierBusinessId String          @map("supplier_business_id")
+  status             QuotationStatus @default(DRAFT)
+  revision           Int             @default(1)
+  currency           String          @default("AED")
+  subtotal           Float           @default(0)
+  taxTotal           Float           @default(0)
+  total              Float           @default(0)
+  validUntil         DateTime?       @map("valid_until")
+  notes              String?
+  submittedAt        DateTime?       @map("submitted_at")
+  decidedAt          DateTime?       @map("decided_at")
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  rfq              Rfq                @relation(fields: [rfqId], references: [id], onDelete: Restrict)
+  buyerBusiness    Business           @relation("QuotationBuyer", fields: [buyerBusinessId], references: [id], onDelete: Restrict)
+  supplierBusiness Business           @relation("QuotationSupplier", fields: [supplierBusinessId], references: [id], onDelete: Restrict)
+  lines            QuotationLine[]
+  // Legacy: before Propanet quoted buyers itself, accepting a supplier's quotation
+  // raised the order directly. New orders link a BuyerQuote instead.
+  order            Order?
+  quoteSources     BuyerQuoteSource[]
+
+  @@unique([rfqId, supplierBusinessId]) // one quotation per supplier per RFQ
+  @@index([buyerBusinessId, status])
+  @@index([supplierBusinessId, status])
+  @@map("quotations")
+}
+
+model QuotationLine {
+  id                 String  @id @default(cuid())
+  quotationId        String  @map("quotation_id")
+  rfqLineId          String? @map("rfq_line_id")
+  buyerBusinessId    String  @map("buyer_business_id")
+  supplierBusinessId String  @map("supplier_business_id")
+  productId          String? @map("product_id") // the supplier's own offer
+  description        String
+  quantity           Int
+  unitPrice          Float   @map("unit_price") // the supplier's cost to Propanet
+  lineTotal          Float   @map("line_total")
+
+  quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  rfqLine   RfqLine?  @relation(fields: [rfqLineId], references: [id], onDelete: SetNull)
+  product   Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([quotationId])
+  @@map("quotation_lines")
+}
+
+// PROPANET's quote to a buyer — the price the buyer accepts. Buyer-owned
+// (business_id = the buyer), so it carries nothing about any supplier: which
+// quotation it was priced from, and at what cost, is in BuyerQuoteSource, which the
+// buyer cannot read.
+//
+// One row per revision. Sending a new revision supersedes the previous one, so a
+// buyer accepting from a stale screen is refused rather than handed different prices.
+model BuyerQuote {
+  id           String           @id @default(cuid())
+  reference    String           @unique // "QT-00042"
+  rfqId        String           @map("rfq_id")
+  businessId   String           @map("business_id") // the buyer
+  revision     Int
+  status       BuyerQuoteStatus @default(DRAFT)
+  currency     String           @default("AED")
+  subtotal     Float            @default(0)
+  taxRate      Float            @map("tax_rate")
+  taxTotal     Float            @default(0)
+  total        Float            @default(0)
+  validUntil   DateTime?        @map("valid_until")
+  notes        String? // Propanet's own words to the buyer
+  supersedesId String?          @map("supersedes_id")
+  sentAt       DateTime?        @map("sent_at")
+  decidedAt    DateTime?        @map("decided_at")
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  rfq      Rfq               @relation(fields: [rfqId], references: [id], onDelete: Restrict)
+  business Business          @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  lines    BuyerQuoteLine[]
+  source   BuyerQuoteSource?
+  order    Order?
+
+  @@unique([rfqId, revision])
+  @@index([businessId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("buyer_quotes")
+}
+
+model BuyerQuoteLine {
+  id               String  @id @default(cuid())
+  buyerQuoteId     String  @map("buyer_quote_id")
+  businessId       String  @map("business_id")
+  rfqLineId        String? @map("rfq_line_id")
+  catalogProductId String? @map("catalog_product_id")
+  // Propanet's description. Seeded from the buyer's own request line, never from the
+  // supplier's quotation, so supplier-authored text does not reach the buyer.
+  description      String
+  quantity         Int
+  unit             String  @default("unit")
+  unitPrice        Float   @map("unit_price") // Propanet's selling price
+  lineTotal        Float   @map("line_total")
+
+  quote          BuyerQuote            @relation(fields: [buyerQuoteId], references: [id], onDelete: Cascade)
+  catalogProduct CatalogProduct?       @relation(fields: [catalogProductId], references: [id], onDelete: SetNull)
+  source         BuyerQuoteLineSource?
+
+  @@index([buyerQuoteId])
+  @@map("buyer_quote_lines")
+}
+
+// Which supplier quotation a buyer quote was priced from, and how. PLATFORM-ONLY.
+// Accepting the quote issues the purchase order from exactly this revision; if the
+// supplier has since withdrawn or re-priced it, the order waits for Propanet to route.
+model BuyerQuoteSource {
+  buyerQuoteId       String        @id @map("buyer_quote_id")
+  quotationId        String        @map("quotation_id")
+  quotationRevision  Int           @map("quotation_revision")
+  supplierBusinessId String        @map("supplier_business_id")
+  pricingMethod      PricingMethod @map("pricing_method")
+  pricingValue       Float         @map("pricing_value")
+  createdAt          DateTime      @default(now())
+
+  quote            BuyerQuote @relation(fields: [buyerQuoteId], references: [id], onDelete: Cascade)
+  quotation        Quotation  @relation(fields: [quotationId], references: [id], onDelete: Restrict)
+  supplierBusiness Business   @relation(fields: [supplierBusinessId], references: [id], onDelete: Restrict)
+
+  @@index([quotationId])
+  @@map("buyer_quote_sources")
+}
+
+// The cost behind one buyer-quote line, snapshot at pricing time. PLATFORM-ONLY.
+// `quotationLineId` is a snapshot reference, not a foreign key: a supplier revising
+// its quotation replaces its lines, and this record must survive that.
+model BuyerQuoteLineSource {
+  buyerQuoteLineId String        @id @map("buyer_quote_line_id")
+  buyerQuoteId     String        @map("buyer_quote_id")
+  quotationLineId  String?       @map("quotation_line_id")
+  unitCost         Float         @map("unit_cost")
+  pricingMethod    PricingMethod @map("pricing_method")
+  pricingValue     Float         @map("pricing_value")
+
+  line BuyerQuoteLine @relation(fields: [buyerQuoteLineId], references: [id], onDelete: Cascade)
+
+  @@index([buyerQuoteId])
+  @@map("buyer_quote_line_sources")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The sale: Propanet → buyer. Buyer-owned documents (buyer_business_id), readable by
+// the buyer and by Propanet — never by a supplier. There is no supplier column here:
+// which supplier fulfils an order is recorded on its PurchaseOrder.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The buyer's order with Propanet. Prices are Propanet's, snapshot at placement.
+// Fulfilment progress follows the order's active purchase order (see
+// purchase-order-lifecycle.ts): the buyer sees "confirmed" when the supplier
+// confirms, without ever seeing the supplier.
+model Order {
+  id                   String        @id @default(cuid())
+  reference            String        @unique // e.g. "ORD-00042"
+  buyerBusinessId      String        @map("buyer_business_id")
+  rfqId                String?       @map("rfq_id")
+  // Legacy link to the supplier quotation an order was once raised from directly.
+  // Unique: one quotation, one order.
+  quotationId          String?       @unique @map("quotation_id")
+  // Unique: accepting a quote raises exactly one order, as a database invariant.
+  buyerQuoteId         String?       @unique @map("buyer_quote_id")
+  createdByUserId      String        @map("created_by_user_id")
+  status               OrderStatus   @default(DRAFT)
+  paymentStatus        PaymentStatus @default(UNPAID)
+  currency             String        @default("AED")
+  subtotal             Float         @default(0)
+  taxRate              Float?        @map("tax_rate") // null on orders placed before it was recorded
+  taxTotal             Float         @default(0)
+  total                Float         @default(0)
+  shippingAddress      Json?         @map("shipping_address")
+  deliveryInstructions String?       @map("delivery_instructions")
+  expectedDeliveryAt   DateTime?     @map("expected_delivery_at")
+  placedAt             DateTime?     @map("placed_at")
+  assignedAt           DateTime?     @map("assigned_at")
+  confirmedAt          DateTime?     @map("confirmed_at")
+  deliveredAt          DateTime?     @map("delivered_at")
+  cancelledAt          DateTime?     @map("cancelled_at")
+  cancellationReason   String?       @map("cancellation_reason")
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
+
+  buyerBusiness  Business              @relation("OrderBuyer", fields: [buyerBusinessId], references: [id], onDelete: Restrict)
+  rfq            Rfq?                  @relation(fields: [rfqId], references: [id], onDelete: SetNull)
+  quotation      Quotation?            @relation(fields: [quotationId], references: [id], onDelete: SetNull)
+  buyerQuote     BuyerQuote?           @relation(fields: [buyerQuoteId], references: [id], onDelete: Restrict)
+  lines          OrderLine[]
+  events         OrderEvent[]
+  buyerNotes     OrderBuyerNote[]
+  invoices       Invoice[]
+  purchaseOrders PurchaseOrder[]
+  allocations    OrderLineAllocation[]
+  priceRevisions OrderPriceRevision[]
+  review         OrderReview?
+
+  @@index([buyerBusinessId, status])
+  // Each list, newest first. Measured at 1M orders: a buyer with 100k orders
+  // 767 ms → <1 ms; the staff list over every tenant 249 ms → <1 ms.
+  @@index([buyerBusinessId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  // The staff routing queue and status tiles.
+  @@index([status, createdAt(sort: Desc)])
+  @@map("orders")
+}
+
+// Line items snapshot Propanet's product name, code and price at placement: a later
+// price change, rename or re-sourcing never rewrites an order already placed.
+model OrderLine {
+  id               String  @id @default(cuid())
+  orderId          String  @map("order_id")
+  buyerBusinessId  String  @map("buyer_business_id")
+  catalogProductId String? @map("catalog_product_id")
+  name             String
+  sku              String // Propanet's code (orders placed before the catalogue carry the old one)
+  unit             String  @default("unit")
+  unitPrice        Float   @map("unit_price") // Propanet's selling price
+  quantity         Int
+  lineTotal        Float   @map("line_total")
+  // How the line total was made up when the quantity spanned several prices:
+  // [{ quantity, unitPrice }], cheapest first. Null when one price covered the line
+  // (unitPrice is then exact). With a breakdown, unitPrice is the effective average
+  // (lineTotal / quantity, unrounded) and lineTotal is the sum of the rounded parts.
+  // Propanet's prices only — no supplier, cost or offer appears here.
+  priceBreakdown   Json?   @map("price_breakdown")
+
+  order              Order                    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  catalogProduct     CatalogProduct?          @relation(fields: [catalogProductId], references: [id], onDelete: SetNull)
+  purchaseOrderLines PurchaseOrderLine[]
+  allocations        OrderLineAllocation[]
+  revisionLines      OrderPriceRevisionLine[]
+
+  @@index([orderId])
+  @@index([catalogProductId])
+  @@map("order_lines")
+}
+
+// The buyer's order timeline. Written by the buyer (placing, cancelling) and by
+// Propanet (routing, and fulfilment steps mirrored from the purchase order, with
+// Propanet's own wording — a supplier's free-text note stays on the purchase order).
+model OrderEvent {
+  id              String      @id @default(cuid())
+  orderId         String      @map("order_id")
+  buyerBusinessId String      @map("buyer_business_id")
+  status          OrderStatus
+  note            String?
+  actorType       ActorType   @map("actor_type")
+  actorId         String      @map("actor_id")
+  createdAt       DateTime    @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_events")
+}
+
+// Buyer-private annotation on an order (internal reference, cost centre).
+model OrderBuyerNote {
+  id         String   @id @default(cuid())
+  orderId    String   @map("order_id")
+  businessId String   @map("business_id")
+  note       String
+  costCenter String?  @map("cost_center")
+  createdAt  DateTime @default(now())
+
+  order    Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+  @@index([orderId])
+  @@map("order_buyer_notes")
+}
+
+// The buyer's review of a delivered order: a rating, what went wrong (if anything),
+// and a comment. Buyer-owned and written to PROPANET, about Propanet's order: the
+// buyer never learns who supplied it. Staff attribute it to the supplier(s) that
+// delivered the order (through its purchase orders); a supplier never reads it —
+// the comment is the buyer's own words and could identify the buyer.
+model OrderReview {
+  id              String   @id @default(cuid())
+  orderId         String   @unique @map("order_id")
+  buyerBusinessId String   @map("buyer_business_id")
+  rating          Int // 1–5, CHECK in the migration
+  // What went wrong, from a fixed list (ORDER_REVIEW_ISSUES); empty when nothing did.
+  issues          String[] @default([])
+  comment         String?
+  createdByUserId String   @map("created_by_user_id")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([buyerBusinessId, createdAt(sort: Desc)])
+  @@index([rating, createdAt(sort: Desc)])
+  @@map("order_reviews")
+}
+
+// One share of an order line in Propanet's sourcing plan: this many units, from this
+// supplier (and offer), at this cost. PLATFORM-ONLY — it names the supplier and its
+// cost, so no tenant policy exists on it, and nothing on the buyer's order points here.
+//
+// One order line may be split across several suppliers (150 units = 100 from the
+// cheapest offer + 50 from the next). Each share is routed to its supplier as a
+// purchase-order line; one order can therefore have several purchase orders.
+//
+// Three costs are kept apart, and none overwrites another:
+//   * plannedUnitCost  — the offer's cost when the share was planned (for a CHECKOUT
+//                        share, the cost at the moment the buyer ordered). Snapshot.
+//   * verifiedUnitCost — what the supplier confirmed to Propanet staff. Set by verify.
+//   * the purchase-order line's unitCost — what Propanet actually agreed to pay.
+// The live offer is read beside them, never copied over them.
+model OrderLineAllocation {
+  id                  String           @id @default(cuid())
+  orderId             String           @map("order_id")
+  orderLineId         String           @map("order_line_id")
+  supplierBusinessId  String           @map("supplier_business_id")
+  // The supplier's offer this share draws on, if any — a share agreed off-catalogue
+  // has none. Stock is committed against it when the supplier confirms.
+  offerId             String?          @map("offer_id")
+  quantity            Int
+  plannedUnitCost     Float?           @map("planned_unit_cost") // null: no offer, cost to agree
+  // Propanet's stored price for units from this offer, when planned at checkout:
+  // what the buyer's line was priced from. Null for shares planned afterwards.
+  plannedUnitPrice    Float?           @map("planned_unit_price")
+  origin              AllocationOrigin
+  status              AllocationStatus @default(PLANNED)
+  verifiedUnitCost    Float?           @map("verified_unit_cost")
+  verifiedAt          DateTime?        @map("verified_at")
+  verifiedBy          String?          @map("verified_by") // employee id, or 'system' (quote)
+  verificationNote    String?          @map("verification_note")
+  // The purchase-order line this share was issued as. A share whose purchase order
+  // was cancelled (returned to routing) keeps pointing at it until routed again.
+  purchaseOrderLineId String?          @unique @map("purchase_order_line_id")
+  createdBy           String           @map("created_by") // employee id, buyer user id, or 'system'
+  createdAt           DateTime         @default(now())
+  supersededAt        DateTime?        @map("superseded_at")
+  supersededReason    String?          @map("superseded_reason")
+
+  order             Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderLine         OrderLine          @relation(fields: [orderLineId], references: [id], onDelete: Cascade)
+  supplierBusiness  Business           @relation(fields: [supplierBusinessId], references: [id], onDelete: Restrict)
+  offer             Product?           @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  purchaseOrderLine PurchaseOrderLine? @relation(fields: [purchaseOrderLineId], references: [id], onDelete: SetNull)
+
+  // The order's plan, line by line (the staff order screen and routing read this).
+  @@index([orderId, orderLineId])
+  // The foreign keys a delete cascades or nulls through (an order line, an offer).
+  @@index([orderLineId])
+  @@index([offerId])
+  @@map("order_line_allocations")
+}
+
+// A change to the price of a placed order, proposed by Propanet — typically because
+// a supplier's confirmed cost differs from what the order was priced from — and
+// accepted or rejected by the BUYER. Buyer-owned: the buyer reads it and decides;
+// the decision is applied by Propanet in the buyer's own transaction.
+//
+// The order's lines are re-priced only on acceptance, and the revision keeps the
+// prices it replaced, so what the buyer originally agreed is never lost.
+//
+// RETIRED 2026-11-14: a shop order is fixed at the price shown at checkout, so no
+// new revisions are proposed. The table keeps the history of those already decided
+// (open ones were withdrawn by migration 20261114130000_fixed_price_orders).
+model OrderPriceRevision {
+  id               String              @id @default(cuid())
+  orderId          String              @map("order_id")
+  buyerBusinessId  String              @map("buyer_business_id")
+  status           PriceRevisionStatus @default(PROPOSED)
+  // Propanet's words to the buyer: why the price is changing. Never a supplier's.
+  reason           String
+  previousSubtotal Float               @map("previous_subtotal")
+  previousTaxTotal Float               @map("previous_tax_total")
+  previousTotal    Float               @map("previous_total")
+  subtotal         Float
+  taxTotal         Float               @map("tax_total")
+  total            Float
+  proposedBy       String              @map("proposed_by") // employee id
+  proposedAt       DateTime            @default(now()) @map("proposed_at")
+  decidedAt        DateTime?           @map("decided_at")
+  decidedBy        String?             @map("decided_by") // buyer user id, or employee id (withdrawn)
+
+  order         Order                    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  buyerBusiness Business                 @relation(fields: [buyerBusinessId], references: [id], onDelete: Cascade)
+  lines         OrderPriceRevisionLine[]
+
+  @@index([orderId, proposedAt(sort: Desc)])
+  @@index([buyerBusinessId, status])
+  @@map("order_price_revisions")
+}
+
+// One line of a price revision: the line's price before and after.
+model OrderPriceRevisionLine {
+  id                     String @id @default(cuid())
+  revisionId             String @map("revision_id")
+  buyerBusinessId        String @map("buyer_business_id")
+  orderLineId            String @map("order_line_id")
+  quantity               Int
+  previousUnitPrice      Float  @map("previous_unit_price")
+  previousLineTotal      Float  @map("previous_line_total")
+  // The line's price breakdown before (order_lines.price_breakdown), kept so an
+  // accepted change never loses how the original price was made up.
+  previousPriceBreakdown Json?  @map("previous_price_breakdown")
+  unitPrice              Float  @map("unit_price")
+  lineTotal              Float  @map("line_total")
+
+  revision  OrderPriceRevision @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  orderLine OrderLine          @relation(fields: [orderLineId], references: [id], onDelete: Cascade)
+
+  @@index([revisionId])
+  @@index([orderLineId])
+  @@map("order_price_revision_lines")
+}
+
+// Propanet's invoice to the buyer. Buyer-owned, platform-managed; a supplier has no
+// access to it (what Propanet owes a supplier is a SupplierPayable).
+model Invoice {
+  id              String        @id @default(cuid())
+  number          String        @unique // e.g. "INV-00042"
+  orderId         String        @map("order_id")
+  buyerBusinessId String        @map("buyer_business_id")
+  status          InvoiceStatus @default(DRAFT)
+  currency        String        @default("AED")
+  subtotal        Float         @default(0)
+  taxRate         Float?        @map("tax_rate")
+  taxTotal        Float         @default(0)
+  total           Float         @default(0)
+  // Always the sum of this invoice's payments (maintained under the invoice's row
+  // lock, and backstopped by a CHECK against the total).
+  amountPaid      Float         @default(0) @map("amount_paid")
+  dueDate         DateTime?     @map("due_date")
+  issuedAt        DateTime?     @map("issued_at")
+  paidAt          DateTime?     @map("paid_at")
+  voidedAt        DateTime?     @map("voided_at")
+  voidReason      String?       @map("void_reason")
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  order         Order            @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  buyerBusiness Business         @relation("InvoiceBuyer", fields: [buyerBusinessId], references: [id], onDelete: Restrict)
+  payments      InvoicePayment[]
+
+  @@index([buyerBusinessId, status])
+  @@index([buyerBusinessId, createdAt(sort: Desc)])
+  // Issuing an invoice looks up the live invoice for its order.
+  @@index([orderId])
+  @@index([createdAt(sort: Desc)])
+  @@index([status, dueDate])
+  @@map("invoices")
+}
+
+// One payment received against an invoice. The (invoice, reference) pair is unique:
+// the bank or transfer reference is the payment's identity, so recording it twice —
+// a retry, a double click, two staff at once — applies it once.
+model InvoicePayment {
+  id         String   @id @default(cuid())
+  invoiceId  String   @map("invoice_id")
+  businessId String   @map("business_id") // the buyer
+  amount     Float
+  reference  String
+  receivedAt DateTime @map("received_at")
+  recordedBy String   @map("recorded_by") // employee id
+  createdAt  DateTime @default(now())
+
+  invoice  Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Restrict)
+
+  @@unique([invoiceId, reference])
+  @@index([businessId])
+  @@map("invoice_payments")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The purchase: supplier → Propanet. Supplier-owned documents (business_id = the
+// supplier), readable by that supplier and by Propanet — never by a buyer. Nothing
+// here carries Propanet's selling price.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Propanet's purchase order to the supplier fulfilling one buyer order. At most one
+// is active per order (a partial unique index): re-routing cancels the old one and
+// issues a new one, so the replaced supplier keeps its record of what it was asked.
+//
+// Costs are snapshot at issue from the supplier's offer or quotation; a supplier
+// repricing later never changes a purchase order already issued.
+model PurchaseOrder {
+  id                   String              @id @default(cuid())
+  reference            String              @unique // "PO-00042"
+  businessId           String              @map("business_id") // the supplier
+  orderId              String              @map("order_id")
+  status               PurchaseOrderStatus @default(ISSUED)
+  currency             String              @default("AED")
+  subtotal             Float               @default(0)
+  taxRate              Float?              @map("tax_rate")
+  taxTotal             Float               @default(0)
+  total                Float               @default(0)
+  // Where to deliver: a snapshot of the buyer order's delivery address and
+  // instructions. The supplier sees these and nothing else about the buyer.
+  shippingAddress      Json?               @map("shipping_address")
+  deliveryInstructions String?             @map("delivery_instructions")
+  // The supplier's own working notes (moved here from the old order_fulfillments).
+  pickingNote          String?             @map("picking_note")
+  carrier              String?
+  trackingRef          String?             @map("tracking_ref")
+  issuedBy             String              @map("issued_by") // employee id or 'system'
+  issuedAt             DateTime            @default(now()) @map("issued_at")
+  confirmedAt          DateTime?           @map("confirmed_at")
+  packedAt             DateTime?           @map("packed_at")
+  dispatchedAt         DateTime?           @map("dispatched_at")
+  deliveredAt          DateTime?           @map("delivered_at")
+  declinedAt           DateTime?           @map("declined_at")
+  cancelledAt          DateTime?           @map("cancelled_at")
+  closeReason          String?             @map("close_reason") // why it was declined or cancelled
+  // Set when several suppliers at the SAME cost were sent this share at once: every
+  // purchase order in the race carries the same id, the first supplier to confirm
+  // keeps it, and the rest are cancelled in that confirmation's transaction
+  // (FulfilmentService). Null for an ordinary purchase order.
+  competitionId        String?             @map("competition_id")
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  business Business             @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  order    Order                @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  lines    PurchaseOrderLine[]
+  events   PurchaseOrderEvent[]
+  payable  SupplierPayable?
+
+  @@index([businessId, createdAt(sort: Desc)])
+  @@index([businessId, status])
+  @@index([orderId])
+  @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([competitionId])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderLine {
+  id              String  @id @default(cuid())
+  purchaseOrderId String  @map("purchase_order_id")
+  businessId      String  @map("business_id")
+  orderLineId     String  @map("order_line_id")
+  productId       String? @map("product_id") // the supplier's offer; stock is committed against it
+  name            String // the supplier's own name for it, snapshot
+  sku             String // the supplier's own code, snapshot
+  unit            String  @default("unit")
+  quantity        Int
+  unitCost        Float   @map("unit_cost")
+  lineTotal       Float   @map("line_total")
+
+  purchaseOrder PurchaseOrder        @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  orderLine     OrderLine            @relation(fields: [orderLineId], references: [id], onDelete: Restrict)
+  product       Product?             @relation(fields: [productId], references: [id], onDelete: SetNull)
+  allocation    OrderLineAllocation?
+
+  @@index([purchaseOrderId])
+  @@index([productId])
+  @@index([orderLineId])
+  @@map("purchase_order_lines")
+}
+
+// The purchase order's timeline, shared by the supplier and Propanet. Append-only.
+model PurchaseOrderEvent {
+  id              String              @id @default(cuid())
+  purchaseOrderId String              @map("purchase_order_id")
+  businessId      String              @map("business_id")
+  status          PurchaseOrderStatus
+  note            String?
+  actorType       ActorType           @map("actor_type")
+  actorId         String              @map("actor_id")
+  createdAt       DateTime            @default(now())
+
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  @@index([purchaseOrderId, createdAt])
+  @@map("purchase_order_events")
+}
+
+// What Propanet owes a supplier for one delivered purchase order. Created when the
+// purchase order is delivered, for its total. Payment terms, settlement runs and
+// consolidated supplier invoices are business decisions not modelled yet; the
+// supplier's own invoice number is recorded when it arrives.
+model SupplierPayable {
+  id                 String        @id @default(cuid())
+  reference          String        @unique // "PAY-00042"
+  businessId         String        @map("business_id") // the supplier
+  purchaseOrderId    String        @unique @map("purchase_order_id")
+  status             PayableStatus @default(OPEN)
+  currency           String        @default("AED")
+  amount             Float
+  amountPaid         Float         @default(0) @map("amount_paid")
+  supplierInvoiceRef String?       @map("supplier_invoice_ref")
+  dueDate            DateTime?     @map("due_date")
+  paidAt             DateTime?     @map("paid_at")
+  voidedAt           DateTime?     @map("voided_at")
+  voidReason         String?       @map("void_reason")
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  business      Business          @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  purchaseOrder PurchaseOrder     @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict)
+  payments      SupplierPayment[]
+
+  @@index([businessId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("supplier_payables")
+}
+
+// One payment Propanet made to a supplier. Idempotent on (payable, reference), for
+// the same reason as InvoicePayment.
+model SupplierPayment {
+  id         String   @id @default(cuid())
+  payableId  String   @map("payable_id")
+  businessId String   @map("business_id")
+  amount     Float
+  reference  String
+  paidAt     DateTime @map("paid_at")
+  recordedBy String   @map("recorded_by")
+  createdAt  DateTime @default(now())
+
+  payable  SupplierPayable @relation(fields: [payableId], references: [id], onDelete: Restrict)
+  business Business        @relation(fields: [businessId], references: [id], onDelete: Restrict)
+
+  @@unique([payableId, reference])
+  @@index([businessId])
+  @@map("supplier_payments")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Durable background work — the transactional outbox.
+//
+// A side effect that must not be lost (routing a published RFQ to suppliers) is
+// written here INSIDE the transaction that causes it, then run after commit and
+// retried by the scheduler until it succeeds or is parked as FAILED for staff. The
+// payload carries ids only, never rows. PLATFORM-OWNED: a tenant may enqueue (its
+// own business as `enqueued_by`) and can never read the queue.
+// ─────────────────────────────────────────────────────────────────────────────
+model PendingWork {
+  id          String     @id @default(cuid())
+  kind        String // e.g. "rfq.route"
+  payload     Json
+  // At most one PENDING job per key, so enqueuing the same work twice is a no-op.
+  dedupeKey   String?    @map("dedupe_key")
+  status      WorkStatus @default(PENDING)
+  attempts    Int        @default(0)
+  maxAttempts Int        @default(8) @map("max_attempts")
+  runAfter    DateTime   @default(now()) @map("run_after")
+  lockedUntil DateTime?  @map("locked_until")
+  lastError   String?    @map("last_error")
+  result      Json?
+  enqueuedBy  String     @map("enqueued_by") // business id, employee id or 'system'
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  completedAt DateTime?  @map("completed_at")
+
+  @@index([status, runAfter])
+  @@index([kind, createdAt(sort: Desc)])
+  @@map("pending_work")
 }

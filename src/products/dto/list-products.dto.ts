@@ -1,5 +1,13 @@
+import { ProductStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsString, Min } from 'class-validator';
+import {
+  IsEnum,
+  IsInt,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 /**
  * Pagination bounds are validated here and clamped in the service — client input is
@@ -20,5 +28,15 @@ export class ListProductsQueryDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(120)
   search?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  category?: string;
+
+  @IsOptional()
+  @IsEnum(ProductStatus)
+  status?: ProductStatus;
 }

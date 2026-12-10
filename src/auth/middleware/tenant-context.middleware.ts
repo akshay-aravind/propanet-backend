@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
+import { BusinessStatus, MembershipStatus, UserStatus } from '@prisma/client';
 import { TokenService } from '../tokens/token.service';
 import { extractBearer } from '../tokens/bearer';
 import { TenantContextService } from '../../tenant/tenant-context.service';
@@ -38,10 +39,23 @@ export class TenantContextMiddleware implements NestMiddleware {
       const claims = this.tokens.verifyTenantAccess(token);
 
       // Re-validate the membership under its own business scope (RLS-safe read).
+      // The business and the person must still be in good standing too: suspending
+      // a business delists its catalogue, and without this its people could keep
+      // placing orders and moving fulfilment until their tokens aged out.
       const membership = await this.tenantDb.runWithBusiness(claims.bid, (tx) =>
         tx.membership.findFirst({
-          where: { id: claims.mid, businessId: claims.bid, status: 'ACTIVE' },
-          select: { userId: true, permsVersion: true },
+          where: {
+            id: claims.mid,
+            businessId: claims.bid,
+            status: MembershipStatus.ACTIVE,
+            business: { status: BusinessStatus.ACTIVE },
+            user: { status: UserStatus.ACTIVE },
+          },
+          select: {
+            userId: true,
+            permsVersion: true,
+            business: { select: { canBuy: true, canSell: true } },
+          },
         }),
       );
 
@@ -60,6 +74,8 @@ export class TenantContextMiddleware implements NestMiddleware {
           businessId: claims.bid,
           membershipId: claims.mid,
           permsVersion: claims.pv,
+          canBuy: membership.business.canBuy,
+          canSell: membership.business.canSell,
         },
         () => next(),
       );

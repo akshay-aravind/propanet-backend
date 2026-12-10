@@ -1,22 +1,23 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import * as bcrypt from 'bcrypt';
+import { BusinessStatus, MembershipStatus, UserStatus } from '@prisma/client';
 import * as crypto from 'node:crypto';
-import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantDbService } from '../tenant/tenant-db.service';
 import { TokenService } from './tokens/token.service';
-import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
-
-const BCRYPT_ROUNDS = 10;
+import { hashSecret, verifySecret } from './passwords';
 
 /**
- * Identity-plane authentication: register/login a person, list the businesses they
- * belong to, and exchange an identity token for a tenant-scoped access token.
+ * Identity-plane authentication: sign a person in, list the businesses they belong
+ * to, and exchange an identity token for a tenant-scoped access token.
  *
  * Identity proves "who". It grants access to nothing on its own — authority comes
  * only from a membership, minted into a separate access token per business.
+ *
+ * Accounts are not created here. Propanet provisions every user
+ * (PlatformProvisioningService), so by the time anyone reaches this file they have
+ * been given an email and a password by a staff member.
  */
 @Injectable()
 export class AuthService {
@@ -27,38 +28,19 @@ export class AuthService {
     private readonly config: ConfigService,
   ) {}
 
-  async register(dto: RegisterDto) {
-    const email = dto.email.trim().toLowerCase();
-    const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
-
-    try {
-      const user = await this.prisma.user.create({
-        data: { email, password: passwordHash },
-        select: { id: true, email: true, createdAt: true },
-      });
-      return user;
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        // Same generic response whether or not the email exists — no enumeration.
-        throw new UnauthorizedException('Registration failed');
-      }
-      throw error;
-    }
-  }
-
   async login(dto: LoginDto) {
     const email = dto.email.trim().toLowerCase();
 
     // Identical generic error for "no such user" and "wrong password" — never
     // reveal which, to prevent user enumeration.
     const user = await this.prisma.user.findUnique({ where: { email } });
-    if (!user) throw new UnauthorizedException('Invalid credentials');
 
-    const ok = await bcrypt.compare(dto.password, user.password);
-    if (!ok) throw new UnauthorizedException('Invalid credentials');
+    // Compared even when the email is unknown, so timing does not reveal which
+    // emails have accounts. A suspended identity fails exactly like a wrong password.
+    const ok = await verifySecret(dto.password, user?.password);
+    if (!user || !ok || user.status !== UserStatus.ACTIVE) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
 
     const identityToken = this.tokens.signIdentity(user.id, user.email);
     const refreshToken = await this.issueRefreshToken(user.id);
@@ -74,7 +56,10 @@ export class AuthService {
   async listMemberships(userId: string) {
     const memberships = await this.tenantDb.runAsUser(userId, (tx) =>
       tx.membership.findMany({
-        where: { userId, status: { in: ['ACTIVE', 'INVITED'] } },
+        where: {
+          userId,
+          status: { in: [MembershipStatus.ACTIVE, MembershipStatus.INVITED] },
+        },
         select: {
           id: true,
           status: true,
@@ -99,13 +84,20 @@ export class AuthService {
 
   /**
    * Trade an identity token for a tenant-scoped access token. Requires an ACTIVE
-   * membership in the target business. The token carries the membership's current
+   * membership in an ACTIVE business — a suspended business keeps its data but its
+   * people can no longer act for it. The token carries the membership's current
    * permsVersion so the tenant middleware can reject it the instant a role changes.
    */
   async exchangeToken(userId: string, businessId: string) {
     const membership = await this.tenantDb.runAsUser(userId, (tx) =>
       tx.membership.findFirst({
-        where: { userId, businessId, status: 'ACTIVE' },
+        where: {
+          userId,
+          businessId,
+          status: MembershipStatus.ACTIVE,
+          business: { status: BusinessStatus.ACTIVE },
+          user: { status: UserStatus.ACTIVE },
+        },
         select: { id: true, permsVersion: true },
       }),
     );
@@ -128,24 +120,44 @@ export class AuthService {
   async refresh(rawToken: string) {
     const session = await this.validateRefreshToken(rawToken);
 
-    const [identityToken, refreshToken] = await Promise.all([
-      Promise.resolve(
-        this.tokens.signIdentity(session.user.id, session.user.email),
-      ),
-      this.rotateRefreshToken(session.id, session.user.id),
-    ]);
+    // Rotate first: if this request lost a race for the same token, it must not walk
+    // away with an identity token either.
+    const refreshToken = await this.rotateRefreshToken(
+      session.id,
+      session.user.id,
+    );
+    const identityToken = this.tokens.signIdentity(
+      session.user.id,
+      session.user.email,
+    );
 
     return { identityToken, refreshToken };
   }
 
-  /** Revoke the session behind a refresh token (idempotent, generic on failure). */
+  /**
+   * Revoke the session behind a refresh token (idempotent, generic on failure).
+   *
+   * The secret is verified, not just the session id: the id is the public half of
+   * the token, and revoking on it alone would let anyone who saw one sign someone
+   * else out.
+   */
   async logout(rawToken: string) {
     const parsed = this.parseRefreshToken(rawToken);
     if (parsed) {
-      await this.prisma.session.updateMany({
-        where: { id: parsed.sessionId, revokedAt: null },
-        data: { revokedAt: new Date() },
+      const session = await this.prisma.session.findUnique({
+        where: { id: parsed.sessionId },
+        select: { tokenHash: true, revokedAt: true },
       });
+      if (
+        session &&
+        session.revokedAt === null &&
+        (await verifySecret(parsed.secret, session.tokenHash))
+      ) {
+        await this.prisma.session.updateMany({
+          where: { id: parsed.sessionId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
     }
     return { message: 'Logged out' };
   }
@@ -157,7 +169,7 @@ export class AuthService {
 
   private async issueRefreshToken(userId: string): Promise<string> {
     const secret = crypto.randomBytes(32).toString('hex');
-    const tokenHash = await bcrypt.hash(secret, BCRYPT_ROUNDS);
+    const tokenHash = await hashSecret(secret);
     const expiresAt = new Date();
     expiresAt.setDate(
       expiresAt.getDate() + this.config.get<number>('refreshTokenTtlDays')!,
@@ -170,14 +182,23 @@ export class AuthService {
     return `${session.id}.${secret}`;
   }
 
+  /**
+   * Revoke the presented session and issue its successor.
+   *
+   * The revoke is a compare-and-set on `revokedAt IS NULL`, not a blind update: two
+   * requests racing with the same refresh token both pass validation, and without the
+   * condition both would mint a new session — one stolen token becoming two live ones.
+   * Only the request that actually flips the row gets a successor.
+   */
   private async rotateRefreshToken(
     sessionId: string,
     userId: string,
   ): Promise<string> {
-    await this.prisma.session.update({
-      where: { id: sessionId },
+    const { count } = await this.prisma.session.updateMany({
+      where: { id: sessionId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    if (count !== 1) throw new UnauthorizedException('Invalid refresh token');
     return this.issueRefreshToken(userId);
   }
 
@@ -195,18 +216,21 @@ export class AuthService {
 
     const session = await this.prisma.session.findUnique({
       where: { id: parsed.sessionId },
-      include: { user: { select: { id: true, email: true } } },
+      include: { user: { select: { id: true, email: true, status: true } } },
     });
 
     if (
       !session ||
       session.revokedAt !== null ||
-      session.expiresAt.getTime() < Date.now()
+      session.expiresAt.getTime() < Date.now() ||
+      // A suspended identity must not be able to keep minting tokens for a week on
+      // the strength of a refresh token issued before the suspension.
+      session.user.status !== UserStatus.ACTIVE
     ) {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const ok = await bcrypt.compare(parsed.secret, session.tokenHash);
+    const ok = await verifySecret(parsed.secret, session.tokenHash);
     if (!ok) throw new UnauthorizedException('Invalid refresh token');
 
     return session;
